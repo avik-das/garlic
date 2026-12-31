@@ -1460,8 +1460,24 @@ module AST
 
   class GarlicModule
     def codegen(filename, symbol_prefix, is_main, all_modules)
+      # A unique positive integer used to identify this file, needed to emit
+      # DWARF debugging information in the generated assembly.
+      #
+      # Only GarlicModules will have any codegen, so only consider those
+      # modules to ensure all numerical identifiers are sequential, without any
+      # gaps.
+      all_garlic_modules = all_modules.find_all { |mod|
+        mod.module_type == ProgramModule::MODULE_TYPE_GARLIC
+      }
+      filenum =
+        all_garlic_modules.find_index { |mod| mod.filename == filename }
+      raise ProgramModule::CompileException.new(
+        "Filename #{filename} not found in list of all Garlic modules: " +
+          "#{all_garlic_modules.map(&:filename)}") if filenum.nil?
+
       vm = VM::VM.new(
         filename,
+        filenum,
         symbol_prefix,
         is_main,
         @recursive_requires,
@@ -1705,6 +1721,7 @@ module AST
   class String < Node
     def codegen(vm, program, all_modules)
       name = vm.addstring(@contents)
+      vm.loc(pos)
       vm.movlabelreg "#{name}_contents", "%rdi  # #{pos.to_s_within_file}"
 
       vm.with_aligned_stack do
@@ -1715,6 +1732,7 @@ module AST
 
   class Nil < Node
     def codegen(vm, program, all_modules)
+      vm.loc(pos)
       vm.asm "        mov     $0, %rax  # #{pos.to_s_within_file}"
     end
   end
@@ -1801,6 +1819,7 @@ module AST
     def codegen(vm, program, all_modules)
       # TODO: large numbers
       val = (@value << 1) | 0x1
+      vm.loc(pos)
       vm.asm "        mov     $#{val}, %rax  # #{pos.to_s_within_file}"
     end
   end
@@ -1818,6 +1837,7 @@ module AST
         # load it in one instruction.
 
         bitstring = [@value].pack('G').unpack('H16').first
+        vm.loc(pos)
         vm.asm "        mov     $0x#{bitstring}, %rax  # #{pos.to_s_within_file}"
         vm.asm "        movq    %rax, %xmm0"
         vm.call "double_to_garlicval"
@@ -1827,12 +1847,14 @@ module AST
 
   class TrueVal < Node
     def codegen(vm, program, all_modules)
+      vm.loc(pos)
       vm.asm "        mov     $2, %rax  # #{pos.to_s_within_file}"
     end
   end
 
   class FalseVal < Node
     def codegen(vm, program, all_modules)
+      vm.loc(pos)
       vm.asm "        mov     $4, %rax  # #{pos.to_s_within_file}"
     end
   end
@@ -1882,6 +1904,7 @@ module AST
       endname = "#{name}_end"
 
       vm.asm "        jmp     #{endname}"
+      vm.loc(pos)
       vm.asm "#{name}: # #{pos.to_s_within_file}"
 
       # lambda body
@@ -2010,6 +2033,7 @@ module AST
 
         vm.asm "        mov     %rax, %rdi"
         vm.asm "        mov     $#{filtered_args.size}, %rsi"
+        vm.loc(pos)
         vm.call "garlic_fncall"
 
         # Make sure to pop off the extra space left on the stack.
@@ -2022,6 +2046,7 @@ module AST
     def codegen(vm, program, all_modules)
       label = vm.genname('if')
 
+      vm.loc(pos)
       vm.asm "# `if` at #{pos.to_s_within_file}"
 
       @cond.codegen(vm, program, all_modules)
@@ -2260,12 +2285,14 @@ end
 module VM
   class VM
     def initialize(filename,
+                   filenum,
                    module_name,
                    is_main,
                    module_requires,
                    module_exports)
       # VM properties
       @filename = filename
+      @filenum = filenum
       @module_name = module_name
       @symbol_prefix = VM.symbol_prefix_from_module_name(module_name)
       @is_main = is_main
@@ -2305,6 +2332,7 @@ module VM
       asm("# " + ("-" * 77))
       asm "# Compiled assembly from #{filename_relative}"
       asm("# " + ("-" * 77))
+      asm(".file #{@filenum} \"#{filename_relative}\"")
       asm ""
 
       asm "# MACROS: needed for cross-platform compatibility"
@@ -2608,6 +2636,10 @@ module VM
         pop
         asm("# unaligning stack")
       end
+    end
+
+    def loc(position)
+      asm ".loc #{@filenum} #{position.line} #{position.col}"
     end
 
     def asm(statement)
